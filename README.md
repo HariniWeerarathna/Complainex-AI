@@ -99,6 +99,45 @@ Use fictional or anonymised complaints only. Do not enter real personal, financi
 
 The latest successful run from each section is saved locally in `.local_state/latest_runs.json` and restored when the app is reopened or refreshed. This file is excluded from Git, is not encrypted, and may contain complaints and generated responses. Do not enter sensitive information.
 
+## Application screenshots
+
+The screenshots below show the complaint assistant, retrieval comparison, and evaluation workflow. The evaluation values shown are one illustrative run, not a validated benchmark.
+
+<details>
+<summary>Complaint Assistant</summary>
+
+![Complaint assistant interface](Screenshots/1.1%20-%20Complaint%20Assistant%20Interface.png)
+
+![Complaint analysis result](Screenshots/1.2%20-%20Complaint%20Analysis%20Result.png)
+
+![Retrieved policy evidence](Screenshots/1.3%20-%20Complaint%20Analysis%20Evidence.png)
+
+</details>
+
+<details>
+<summary>RAG Comparison</summary>
+
+![RAG comparison interface](Screenshots/2.1%20-%20RAG%20Comparison%20Interface.png)
+
+![Prompt-only and hybrid comparison results](Screenshots/2.2%20-%20RAG%20Comparison%20Result.png)
+
+![BM25 and dense comparison results](Screenshots/2.3%20-%20RAG%20Comparison%20Result.png)
+
+![Retrieved policy comparison table](Screenshots/2.4%20-%20RAG%20Policy%20Comparison.png)
+
+</details>
+
+<details>
+<summary>Evaluation Lab</summary>
+
+![Fictional labelled evaluation cases](Screenshots/3.1%20-%20Labelled%20Evaluation%20Set.png)
+
+![Evaluation metrics and confusion matrix](Screenshots/3.2%20-%20Evaluation%20Metrics.png)
+
+![Case-level evaluation and human rating controls](Screenshots/3.3%20-%20Case%20Evaluation%20and%20Human%20Rating.png)
+
+</details>
+
 ## Limitations
 
 - This is a coursework prototype, not a production system.
@@ -111,7 +150,7 @@ The latest successful run from each section is saved locally in `.local_state/la
 - Results may be affected by model, prompt, chunking, retrieval, and top-k settings.
 - A human reviewer must approve every customer-facing response.
 
-The app does not calculate retrieval metrics such as Precision@k or Recall@k, ROUGE, BERTScore, memory use, or repeated-run consistency.
+The evaluation lab calculates source-level Precision@k, Recall@k, MRR, classification metrics, and a category confusion matrix using its fictional labels. It does not calculate ROUGE, BERTScore, memory use, or repeated-run consistency.
 
 ## Troubleshooting
 
@@ -134,4 +173,4 @@ This project demonstrates the following coursework topics:
 
 The application is a prompt engineering and hybrid RAG prototype using a pre-trained local model. Fine-tuning is discussed as an alternative but is not implemented.
 
-Reports should describe only experiments that were performed. Evaluation results are stored in the current Streamlit session unless exported. Claims of accuracy, legal compliance, or production suitability require suitable supporting evidence. The prototype does not replace the required critical analytical report or its references.
+Reports should describe only experiments that were performed. The latest successful run from each app section is saved locally; evaluation runs can also be exported as JSON. Claims of accuracy, legal compliance, or production suitability require suitable supporting evidence. The prototype does not replace the required critical analytical report or its references.
