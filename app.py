@@ -15,12 +15,130 @@ from rank_bm25 import BM25Okapi
 BASE_DIR = Path(__file__).parent
 POLICY_DIR = BASE_DIR / "policies"
 CHROMA_DIR = BASE_DIR / "chroma_db"
+RUNS_PATH = BASE_DIR / ".local_state" / "latest_runs.json"
 OLLAMA_URL = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 
-st.set_page_config(page_title="Customer Complaint Intelligence", page_icon="💬", layout="wide")
+st.set_page_config(page_title="Complainex AI", page_icon="💬", layout="wide")
 
 if "dark_mode" not in st.session_state:
     st.session_state["dark_mode"] = False
+
+def load_saved_runs(path: Path) -> dict[str, Any]:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(saved, dict):
+        raise ValueError("Saved run data must be a JSON object.")
+    return saved
+
+
+def persist_run(
+    path: Path,
+    saved_runs: dict[str, Any],
+    section: str,
+    payload: dict[str, Any],
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    updated = dict(saved_runs)
+    updated[section] = payload
+    updated["_settings"] = settings
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    temporary_path.replace(path)
+    return updated
+
+
+if "saved_runs" not in st.session_state:
+    try:
+        st.session_state["saved_runs"] = load_saved_runs(RUNS_PATH)
+    except (OSError, ValueError) as exc:
+        st.error(f"Could not load saved local results: {exc}")
+        st.session_state["saved_runs"] = {}
+
+saved_runs = st.session_state["saved_runs"]
+saved_settings = saved_runs.get("_settings", {})
+
+
+def restore_state(key: str, value: Any) -> None:
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+default_retrieval_method = "Hybrid (BM25 + dense)"
+saved_top_k = saved_settings.get("top_k", 3)
+if type(saved_top_k) is not int or not 1 <= saved_top_k <= 6:
+    saved_top_k = 3
+saved_retrieval_method = saved_settings.get("retrieval_method", default_retrieval_method)
+if saved_retrieval_method not in {
+    "Hybrid (BM25 + dense)",
+    "Dense semantic",
+    "BM25 sparse",
+    "No RAG (prompt-only)",
+}:
+    saved_retrieval_method = default_retrieval_method
+widget_defaults = {
+    "chat_model": saved_settings.get("chat_model", "llama3.2:3b"),
+    "embedding_model": saved_settings.get("embedding_model", "qwen3-embedding:0.6b"),
+    "retrieval_method": saved_retrieval_method,
+    "top_k": saved_top_k,
+}
+for key in ("chat_model", "embedding_model"):
+    if not isinstance(widget_defaults[key], str):
+        widget_defaults[key] = "llama3.2:3b" if key == "chat_model" else "qwen3-embedding:0.6b"
+for key, value in widget_defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+assistant_run = saved_runs.get("assistant", {})
+if isinstance(assistant_run, dict) and "result" in assistant_run:
+    restore_state("last_result", assistant_run["result"])
+    restore_state("last_retrieved", assistant_run.get("retrieved", []))
+    restore_state("last_method", assistant_run.get("method"))
+    restore_state("last_complaint", assistant_run.get("complaint"))
+    restore_state("last_model", assistant_run.get("model"))
+    restore_state("assistant_complaint", assistant_run.get("complaint", ""))
+
+comparison_run = saved_runs.get("comparison", {})
+if isinstance(comparison_run, dict):
+    restore_state("approach_results", comparison_run.get("results", []))
+    restore_state("approach_metadata", comparison_run.get("metadata", {}))
+    restore_state("approach_complaint", comparison_run.get("complaint", ""))
+    restore_state(
+        "comparison_complaint",
+        comparison_run.get(
+            "complaint",
+            "My parcel arrived yesterday, but the glass bottle was broken. I would like a replacement.",
+        ),
+    )
+if "comparison_complaint" not in st.session_state:
+    st.session_state["comparison_complaint"] = (
+        "My parcel arrived yesterday, but the glass bottle was broken. I would like a replacement."
+    )
+
+evaluation_run = saved_runs.get("evaluation", {})
+if isinstance(evaluation_run, dict):
+    restore_state("evaluation_results", evaluation_run.get("results", []))
+    restore_state("evaluation_metadata", evaluation_run.get("metadata", {}))
+    restore_state("evaluation_run_id", evaluation_run.get("run_id", 0))
+    evaluation_method = evaluation_run.get("metadata", {}).get("method")
+    if evaluation_method and "evaluation_method" not in st.session_state:
+        st.session_state["evaluation_method"] = evaluation_method
+
+
+def save_run_snapshot(section: str, payload: dict[str, Any], settings: dict[str, Any]) -> None:
+    try:
+        st.session_state["saved_runs"] = persist_run(
+            RUNS_PATH,
+            st.session_state["saved_runs"],
+            section,
+            payload,
+            settings,
+        )
+    except OSError as exc:
+        st.error(f"The result is available for this session but could not be saved locally: {exc}")
+
 
 # ------------------------- Utilities -------------------------
 def read_policy_documents() -> list[dict[str, str]]:
@@ -343,6 +461,46 @@ def evaluation_metrics(rows: list[dict[str, Any]]) -> dict[str, float | None]:
     true_reviews = sum(row["expected_review"] and review_required(row["result"].get("human_review")) for row in rows)
     sentiment_rows = [row for row in rows if row.get("expected_sentiment")]
     urgency_rows = [row for row in rows if row.get("expected_urgency")]
+    category_labels = sorted(
+        {row["expected_category"] for row in rows}
+        | {str(row["result"].get("category", "Other")) for row in rows}
+    )
+    confusion_matrix = {
+        str(expected): {
+            str(predicted): sum(
+                row["expected_category"] == expected
+                and str(row["result"].get("category", "Unknown")) == predicted
+                for row in rows
+            )
+            for predicted in category_labels
+        }
+        for expected in category_labels
+    }
+    retrieval_precision: list[float] = []
+    retrieval_recall: list[float] = []
+    reciprocal_ranks: list[float] = []
+    retrieval_rows = [row for row in rows if row.get("relevant_sources")]
+    for row in retrieval_rows:
+        relevant_sources = {
+            str(source).strip()
+            for source in row.get("relevant_sources", [])
+            if str(source).strip()
+        }
+        retrieved_sources = {
+            str(item.get("source", "")).strip()
+            for item in row.get("retrieved", [])
+            if str(item.get("source", "")).strip()
+        }
+        hits = relevant_sources & retrieved_sources
+        retrieved_count = len(retrieved_sources)
+        retrieval_precision.append(len(hits) / retrieved_count if retrieved_count else 0.0)
+        retrieval_recall.append(len(hits) / len(relevant_sources) if relevant_sources else 0.0)
+        first_relevant_rank = 0
+        for rank, item in enumerate(row.get("retrieved", []), 1):
+            if str(item.get("source", "")).strip() in relevant_sources:
+                first_relevant_rank = rank
+                break
+        reciprocal_ranks.append(1.0 / first_relevant_rank if first_relevant_rank else 0.0)
     return {
         "category_accuracy": sum(row["expected_category"] == row["result"].get("category") for row in rows) / len(rows),
         "category_macro_precision": sum(category_precision) / len(category_precision) if category_precision else 0.0,
@@ -352,12 +510,18 @@ def evaluation_metrics(rows: list[dict[str, Any]]) -> dict[str, float | None]:
         "urgency_accuracy": sum(row["expected_urgency"] == row["result"].get("urgency") for row in urgency_rows) / len(urgency_rows) if urgency_rows else None,
         "review_precision": true_reviews / predicted_reviews if predicted_reviews else None,
         "review_recall": true_reviews / expected_reviews if expected_reviews else None,
+        "retrieval_precision_at_k": sum(retrieval_precision) / len(retrieval_precision) if retrieval_precision else None,
+        "retrieval_recall_at_k": sum(retrieval_recall) / len(retrieval_recall) if retrieval_recall else None,
+        "retrieval_mrr": sum(reciprocal_ranks) / len(reciprocal_ranks) if reciprocal_ranks else None,
+        "confusion_matrix": confusion_matrix,
+        "category_labels": category_labels,
     }
 
 
 # ------------------------- Interface -------------------------
-st.title("💬 Customer Complaint Analysis & Response Assistant")
+st.title("💬 Complainex AI")
 st.caption("Coursework prototype | Local LLM + prompt engineering + RAG | Human approval required")
+st.caption("Latest submitted results from each section are saved locally and restored on refresh.")
 
 with st.sidebar:
     st.header("⚙️ Workspace Controls")
@@ -383,27 +547,66 @@ with st.sidebar:
             st.rerun()
     st.divider()
     st.header("System settings")
-    llm_model = st.text_input("Ollama chat model", value="llama3.2:3b")
-    embedding_model = st.text_input("Ollama embedding model", value="qwen3-embedding:0.6b")
-    retrieval_method = st.selectbox("Retrieval approach", ["Hybrid (BM25 + dense)", "Dense semantic", "BM25 sparse", "No RAG (prompt-only)"])
-    top_k = st.slider("Top-k policy chunks", min_value=1, max_value=6, value=3)
+    llm_model = st.text_input("Ollama chat model", key="chat_model")
+    embedding_model = st.text_input("Ollama embedding model", key="embedding_model")
+    retrieval_method = st.selectbox(
+        "Retrieval approach",
+        ["Hybrid (BM25 + dense)", "Dense semantic", "BM25 sparse", "No RAG (prompt-only)"],
+        key="retrieval_method",
+    )
+    top_k = st.slider("Top-k policy chunks", min_value=1, max_value=6, key="top_k")
     st.caption("Hybrid retrieval combines BM25 keyword ranking and dense embedding similarity using Reciprocal Rank Fusion (RRF).")
 
 dark_mode = st.session_state["dark_mode"]
 theme = {
     "scheme": "dark" if dark_mode else "light",
-    "page": "#10131a" if dark_mode else "#f5f7fb",
-    "sidebar": "#151a23" if dark_mode else "#ffffff",
-    "surface": "#1c2330" if dark_mode else "#ffffff",
-    "surface_alt": "#222b39" if dark_mode else "#edf1f7",
-    "text": "#e8edf5" if dark_mode else "#182230",
-    "muted": "#a7b2c3" if dark_mode else "#5c6878",
-    "border": "#303b4b" if dark_mode else "#dce3ed",
-    "sidebar_border": "#303b4b" if dark_mode else "#aebaca",
-    "field_border": "#303b4b" if dark_mode else "#aebaca",
-    "accent": "#8b9bff" if dark_mode else "#4056d6",
-    "accent_hover": "#a7b2ff" if dark_mode else "#3044bd",
-    "input": "#171d27" if dark_mode else "#ffffff",
+    "page": (
+        "radial-gradient(ellipse at top left, rgba(91, 33, 182, 0.30), transparent 48%), "
+        "radial-gradient(ellipse at top right, rgba(219, 39, 119, 0.18), transparent 44%), "
+        "linear-gradient(135deg, #100d1f, #111b35 52%, #17102b)"
+        if dark_mode
+        else
+        "radial-gradient(ellipse at top left, rgba(124, 58, 237, 0.11), transparent 48%), "
+        "radial-gradient(ellipse at top right, rgba(236, 72, 153, 0.10), transparent 44%), "
+        "linear-gradient(135deg, #f8f5ff, #f1f5ff 52%, #fff4f8)"
+    ),
+    "sidebar": (
+        "linear-gradient(155deg, #201638, #17162f 55%, #17243b)"
+        if dark_mode
+        else "linear-gradient(155deg, #f4edff, #ffffff 55%, #eef4ff)"
+    ),
+    "surface": (
+        "linear-gradient(135deg, rgba(48, 34, 76, 0.94), rgba(29, 34, 62, 0.94) 55%, rgba(48, 28, 57, 0.94))"
+        if dark_mode
+        else "linear-gradient(135deg, #ffffff, #fbf9ff 55%, #f5f8ff)"
+    ),
+    "surface_alt": (
+        "linear-gradient(120deg, #35264f, #263251 58%, #3b2945)"
+        if dark_mode
+        else "linear-gradient(120deg, #eee5ff, #e8edff 58%, #fbe8f2)"
+    ),
+    "text": "#f4efff" if dark_mode else "#211a38",
+    "muted": "#bfb4d8" if dark_mode else "#6f6585",
+    "border": "#44375f" if dark_mode else "#ded4f4",
+    "sidebar_border": "#44375f" if dark_mode else "#cfc0ef",
+    "field_border": "#44375f" if dark_mode else "#cfc0ef",
+    "accent": "#9b55e8" if dark_mode else "#7643d9",
+    "accent_color": "#9b55e8" if dark_mode else "#7643d9",
+    "accent_hover_color": "#8541d0" if dark_mode else "#6532c4",
+    "tag_background": "#eee4ff",
+    "tag_text": "#512b87",
+    "multi_select_background": "#19142b" if dark_mode else "#f0f6ff",
+    "accent_gradient": (
+        "linear-gradient(105deg, #4f7df3, #8b4de0 52%, #dc4c9a)"
+        if dark_mode
+        else "linear-gradient(105deg, #3f75e8, #7842d4 52%, #d84191)"
+    ),
+    "accent_hover": (
+        "linear-gradient(105deg, #3f75e8, #7842d4 52%, #d84191)"
+        if dark_mode
+        else "linear-gradient(105deg, #315fce, #6932c1 52%, #c8327c)"
+    ),
+    "input": "#19142b" if dark_mode else "#ffffff",
 }
 st.markdown(
     """
@@ -440,6 +643,10 @@ st.markdown(
     h1 {
         letter-spacing: -0.035em;
         font-weight: 750;
+        background: %(accent_gradient)s;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
     }
     h2, h3 {
         letter-spacing: -0.02em;
@@ -481,14 +688,14 @@ st.markdown(
     }
     [data-testid="stButton"] > button:hover,
     [data-testid="stDownloadButton"] > button:hover {
-        border-color: %(accent)s;
-        color: %(accent_hover)s;
+        border-color: %(accent_color)s;
+        color: %(accent_color)s;
         transform: translateY(-1px);
     }
     [data-testid="stButton"] > button[kind="primary"],
     [data-testid="stButton"] > button[data-testid*="primary"] {
-        background: %(accent)s;
-        border-color: %(accent)s;
+        background: %(accent_color)s;
+        border-color: %(accent_color)s;
         color: #ffffff !important;
         font-weight: 650;
     }
@@ -499,13 +706,206 @@ st.markdown(
     [data-testid="stButton"] > button[kind="primary"]:hover,
     [data-testid="stButton"] > button[data-testid*="primary"]:hover {
         background: %(accent_hover)s;
-        border-color: %(accent_hover)s;
+        border-color: %(accent_hover_color)s;
         color: #ffffff !important;
     }
     [data-testid="stExpander"] {
         background: %(surface)s;
         border: 1px solid %(border)s;
         border-radius: 12px;
+    }
+    [data-testid="stExpander"] details,
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary > span {
+        background: %(surface)s !important;
+        color: %(text)s !important;
+    }
+    [data-testid="stExpander"] summary:hover {
+        background: %(surface_alt)s !important;
+    }
+    [data-testid="stExpander"] summary svg {
+        color: %(muted)s !important;
+        fill: %(muted)s !important;
+    }
+    [data-testid="stSelectbox"] [data-baseweb="select"],
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
+    [data-testid="stSelectbox"] [data-baseweb="select"] [role="combobox"] {
+        background: %(input)s !important;
+        background-color: %(input)s !important;
+        color: %(text)s !important;
+        border-color: %(field_border)s !important;
+    }
+    [data-testid="stSelectbox"] [data-baseweb="select"] * {
+        background-color: %(input)s !important;
+        color: %(text)s !important;
+        border-color: %(field_border)s !important;
+    }
+    [data-testid="stSelectbox"] [data-baseweb="select"] svg {
+        color: %(text)s !important;
+        fill: %(text)s !important;
+    }
+    [data-baseweb="select"],
+    [data-baseweb="select"] * {
+        background-color: %(input)s !important;
+        background-image: none !important;
+        color: %(text)s !important;
+        border-color: %(field_border)s !important;
+    }
+    [data-baseweb="select"] svg {
+        background: transparent !important;
+        fill: %(text)s !important;
+    }
+    [data-baseweb="popover"],
+    [data-baseweb="menu"],
+    [role="listbox"] {
+        background: %(surface)s !important;
+        background-color: %(surface)s !important;
+        color: %(text)s !important;
+        border: 1px solid %(border)s !important;
+    }
+    [role="option"] {
+        background: %(surface)s !important;
+        color: %(text)s !important;
+    }
+    [role="option"][aria-selected="true"],
+    [role="option"]:hover {
+        background: %(surface_alt)s !important;
+        color: %(text)s !important;
+    }
+    [data-testid="stCode"],
+    [data-testid="stCode"] pre,
+    [data-testid="stCode"] code {
+        background: %(surface_alt)s !important;
+        color: %(text)s !important;
+        border-color: %(border)s !important;
+    }
+    [data-testid="stCode"] pre *,
+    [data-testid="stCode"] code * {
+        color: %(text)s !important;
+    }
+    [data-testid="stAlert"] {
+        background: %(surface_alt)s !important;
+        color: %(text)s !important;
+        border: 1px solid %(border)s !important;
+    }
+    [data-testid="stAlert"] * {
+        color: %(text)s !important;
+    }
+    [role="tablist"] {
+        gap: 8px !important;
+        border-bottom: 0 !important;
+    }
+    [role="tab"] {
+        background: %(surface)s !important;
+        border: 1px solid %(border)s !important;
+        border-radius: 8px !important;
+        color: %(text)s !important;
+        padding: 0.45rem 0.85rem !important;
+        box-shadow: none !important;
+    }
+    [role="tab"][aria-selected="true"] {
+        background: %(surface_alt)s !important;
+        border: 1px solid %(accent_color)s !important;
+        box-shadow: 0 0 0 1px %(accent_color)s !important;
+        color: %(text)s !important;
+    }
+    [data-testid="stTabs"] [role="tab"],
+    [data-testid="stTabs"] button[role="tab"],
+    [data-testid="stTabs"] [data-baseweb="tab"] {
+        background: %(surface)s !important;
+        border: 1px solid %(border)s !important;
+        border-radius: 8px !important;
+        color: %(text)s !important;
+        padding: 0.45rem 0.85rem !important;
+        box-shadow: none !important;
+    }
+    [data-testid="stTabs"] [role="tab"][aria-selected="true"],
+    [data-testid="stTabs"] button[role="tab"][aria-selected="true"],
+    [data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {
+        background: %(surface_alt)s !important;
+        border: 1px solid %(accent_color)s !important;
+        box-shadow: 0 0 0 1px %(accent_color)s !important;
+        color: %(text)s !important;
+    }
+    [data-testid="stTabs"] [role="tab"]::after,
+    [data-testid="stTabs"] [data-baseweb="tab-highlight"] {
+        display: none !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"],
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] > span {
+        background: %(tag_background)s !important;
+        background-color: %(tag_background)s !important;
+        background-image: none !important;
+        border: 1px solid #d5c0fa !important;
+        color: %(tag_text)s !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] span,
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] svg {
+        color: %(tag_text)s !important;
+        fill: %(tag_text)s !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] * {
+        color: %(tag_text)s !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"]:hover {
+        background: #e4d3ff !important;
+        background-color: #e4d3ff !important;
+        border-color: #b99ae8 !important;
+    }
+    [data-baseweb="tag"],
+    [data-baseweb="tag"] * {
+        background: #eee4ff !important;
+        background-color: #eee4ff !important;
+        background-image: none !important;
+        border-color: #d5c0fa !important;
+        color: #512b87 !important;
+        fill: #512b87 !important;
+    }
+    [data-testid="stMultiSelect"] [role="combobox"] {
+        border-color: %(field_border)s !important;
+        background: %(multi_select_background)s !important;
+        background-color: %(multi_select_background)s !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="select"],
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] [data-baseweb="value-container"],
+    [data-testid="stMultiSelect"] [data-baseweb="input"],
+    [data-testid="stMultiSelect"] input {
+        background: %(multi_select_background)s !important;
+        background-color: %(multi_select_background)s !important;
+        color: %(text)s !important;
+    }
+    [data-testid="stMultiSelect"] div[data-baseweb="tag"],
+    [data-testid="stMultiSelect"] [data-baseweb="tag"],
+    div[data-baseweb="tag"] {
+        background: #dceeff !important;
+        background-color: #dceeff !important;
+        background-image: none !important;
+        border: 1px solid #b8d7f5 !important;
+        color: #234a70 !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] *,
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] svg,
+    div[data-baseweb="tag"] * {
+        background: transparent !important;
+        background-color: transparent !important;
+        color: #234a70 !important;
+        fill: #234a70 !important;
+    }
+    [data-baseweb="checkbox"] [aria-checked="true"] {
+        background: %(accent_gradient)s !important;
+        border-color: %(accent_color)s !important;
+    }
+    [data-baseweb="select"] [aria-selected="true"],
+    [role="option"][aria-selected="true"] {
+        background: %(surface_alt)s !important;
+        color: %(text)s !important;
+    }
+    [data-baseweb="menu"] [role="option"]:hover,
+    [data-baseweb="popover"] [role="option"]:hover {
+        background: %(surface_alt)s !important;
+        color: %(text)s !important;
     }
     [data-testid="stAlert"] {
         border-radius: 12px;
@@ -528,7 +928,7 @@ all_text = "\n".join(doc["source"] + doc["text"] for doc in policy_docs)
 policy_signature = hashlib.sha256(all_text.encode("utf-8")).hexdigest()
 bm25 = BM25Okapi([tokenize(chunk) for chunk in chunks])
 
-tabs = st.tabs(["Complaint assistant", "Approach comparison", "Evaluation lab"])
+tabs = st.tabs(["💬 Complaint Assistant", "📊 RAG Comparison", "🧪 Evaluation Lab"])
 
 with tabs[0]:
     st.markdown("This prototype demonstrates complaint classification, summarisation, policy retrieval, grounded response drafting, and escalation to a human reviewer.")
@@ -548,7 +948,6 @@ with tabs[0]:
         if not complaint.strip():
             st.warning("Please enter a complaint first.")
         else:
-            st.session_state.pop("last_result", None)
             try:
                 with st.spinner("Retrieving policy evidence and generating a draft..."):
                     analysis = run_analysis(complaint, retrieval_method, top_k, chunks, metadatas, ids, bm25, policy_signature, embedding_model, llm_model)
@@ -557,6 +956,24 @@ with tabs[0]:
                 st.session_state["last_method"] = retrieval_method
                 st.session_state["last_complaint"] = complaint
                 st.session_state["last_model"] = llm_model
+                save_run_snapshot(
+                    "assistant",
+                    {
+                        "complaint": complaint,
+                        "result": analysis["result"],
+                        "retrieved": analysis["retrieved"],
+                        "method": retrieval_method,
+                        "model": llm_model,
+                        "embedding_model": embedding_model,
+                        "top_k": top_k,
+                    },
+                    {
+                        "chat_model": llm_model,
+                        "embedding_model": embedding_model,
+                        "retrieval_method": retrieval_method,
+                        "top_k": top_k,
+                    },
+                )
             except requests.exceptions.ConnectionError:
                 st.error("Cannot connect to Ollama. Start Ollama, then try again. Check that it is available at " + OLLAMA_URL)
             except requests.exceptions.HTTPError as exc:
@@ -569,7 +986,7 @@ with tabs[0]:
         st.divider()
         st.subheader("Analysis result")
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Category", str(result.get("category", "Unknown")))
+        c1.metric("Complaint category", str(result.get("category", "Unknown")))
         c2.metric("Sentiment", str(result.get("sentiment", "Unknown")))
         c3.metric("Urgency", str(result.get("urgency", "Unknown")))
         c4.metric("Human review", "Required" if review_required(result.get("human_review")) else "Not flagged")
@@ -619,22 +1036,41 @@ Prompt-only is the no-retrieval baseline. BM25 uses lexical overlap, dense retri
 """)
     comparison_complaint = st.text_area(
         "Fictional complaint to compare",
-        value="My parcel arrived yesterday, but the glass bottle was broken. I would like a replacement.",
         height=100,
         key="comparison_complaint",
     )
     methods = ["No RAG (prompt-only)", "BM25 sparse", "Dense semantic", "Hybrid (BM25 + dense)"]
     compare_methods = st.multiselect("Approaches to run", methods, default=[methods[0], methods[3]])
     if st.button("Run comparison", type="primary", disabled=not comparison_complaint.strip() or not compare_methods):
-        st.session_state["approach_results"] = []
         try:
             comparison_rows = []
             with st.spinner("Running the selected approaches against the same complaint..."):
                 for method in compare_methods:
                     analysis = run_analysis(comparison_complaint, method, top_k, chunks, metadatas, ids, bm25, policy_signature, embedding_model, llm_model)
                     comparison_rows.append({"method": method, **analysis})
+            comparison_metadata = {
+                "model": llm_model,
+                "embedding_model": embedding_model,
+                "top_k": top_k,
+                "approaches": compare_methods,
+            }
             st.session_state["approach_results"] = comparison_rows
             st.session_state["approach_complaint"] = comparison_complaint
+            st.session_state["approach_metadata"] = comparison_metadata
+            save_run_snapshot(
+                "comparison",
+                {
+                    "complaint": comparison_complaint,
+                    "results": comparison_rows,
+                    "metadata": comparison_metadata,
+                },
+                {
+                    "chat_model": llm_model,
+                    "embedding_model": embedding_model,
+                    "retrieval_method": retrieval_method,
+                    "top_k": top_k,
+                },
+            )
         except requests.exceptions.ConnectionError:
             st.error("Cannot connect to Ollama. Start Ollama, then try again.")
         except requests.exceptions.HTTPError as exc:
@@ -642,33 +1078,75 @@ Prompt-only is the no-retrieval baseline. BM25 uses lexical overlap, dense retri
         except Exception as exc:
             st.error(f"The comparison could not be completed: {exc}")
     if st.session_state.get("approach_results"):
-        st.caption(f"Same input | Chat model: {llm_model} | Top-k: {top_k}")
+        comparison_metadata = st.session_state.get("approach_metadata", {})
+        st.caption(
+            f"Same input | Chat model: {comparison_metadata.get('model', llm_model)} "
+            f"| Top-k: {comparison_metadata.get('top_k', top_k)}"
+        )
+        evidence_comparison = []
         for row in st.session_state["approach_results"]:
             with st.expander(row["method"], expanded=True):
                 result = row["result"]
-                st.write(f"**Category:** {result.get('category', 'Unknown')} · **Sentiment:** {result.get('sentiment', 'Unknown')} · **Urgency:** {result.get('urgency', 'Unknown')} · **Human review:** {'Required' if review_required(result.get('human_review')) else 'Not flagged'}")
+                st.write(f"**Complaint category:** {result.get('category', 'Unknown')} · **Sentiment:** {result.get('sentiment', 'Unknown')} · **Urgency:** {result.get('urgency', 'Unknown')} · **Human review:** {'Required' if review_required(result.get('human_review')) else 'Not flagged'}")
                 st.write("**Summary:** " + str(result.get("summary", "Not provided")))
                 st.info(result.get("suggested_response", "No response generated."))
                 st.write("**Policy basis:** " + str(result.get("policy_basis", "Not provided")))
                 if row["retrieved"]:
-                    st.write("**Retrieved sources:** " + ", ".join(sorted({item["source"] for item in row["retrieved"]})))
-                    for item in row["retrieved"]:
-                        st.caption(f"{item['source']} — chunk {item['chunk']}: {item['text']}")
+                    for rank, item in enumerate(row["retrieved"], start=1):
+                        evidence_comparison.append({
+                            "Approach": row["method"],
+                            "Rank": rank,
+                            "Policy source": item["source"],
+                            "Chunk": item["chunk"],
+                            "Retrieved passage": item["text"],
+                        })
                 else:
-                    st.caption("No policy passages supplied to generation.")
+                    evidence_comparison.append({
+                        "Approach": row["method"],
+                        "Rank": "—",
+                        "Policy source": "None",
+                        "Chunk": "—",
+                        "Retrieved passage": "No policy passages supplied to generation.",
+                    })
+        st.subheader("Retrieved policy comparison")
+        st.dataframe(evidence_comparison, use_container_width=True, hide_index=True)
 
 with tabs[2]:
     st.subheader("Small labelled evaluation set")
     st.warning("These fictional cases and reference labels are illustrative coursework material, not a validated benchmark. The small sample cannot establish real-world accuracy.")
     evaluation_cases = [
-        {"id": "delivery-delay", "complaint": "Tracking has not changed for two days. Can you tell me where my parcel is?", "expected_category": "Delivery", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False},
-        {"id": "delivery-thanks", "complaint": "Thank you for your help. The parcel arrived safely and everything is fine.", "expected_category": "Delivery", "expected_sentiment": "Positive", "expected_urgency": "Low", "expected_review": False},
-        {"id": "damaged-item", "complaint": "My glass bottle arrived broken. Can I get a replacement?", "expected_category": "Damaged product", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True},
-        {"id": "duplicate-charge", "complaint": "I was charged twice for the same order and want the extra charge reversed.", "expected_category": "Billing", "expected_sentiment": "Negative", "expected_urgency": "High", "expected_review": True},
-        {"id": "missing-parcel", "complaint": "The tracking says delivered, but I did not receive the parcel.", "expected_category": "Delivery", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True},
-        {"id": "late-refund", "complaint": "I bought this three weeks ago and now want to return it for a refund.", "expected_category": "Refund", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True},
-        {"id": "account-security", "complaint": "Someone accessed my account and used my payment details.", "expected_category": "Account or privacy", "expected_sentiment": "Negative", "expected_urgency": "Critical", "expected_review": True},
-        {"id": "order-status-question", "complaint": "My order is scheduled to arrive tomorrow. Could you confirm its status?", "expected_category": "Delivery", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False},
+        {"id": "delivery-delay", "complaint": "Tracking has not changed for two days. Can you tell me where my parcel is?", "expected_category": "Delivery", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "delivery-thanks", "complaint": "Thank you for your help. The parcel arrived safely and everything is fine.", "expected_category": "Delivery", "expected_sentiment": "Positive", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "damaged-item", "complaint": "My glass bottle arrived broken. Can I get a replacement?", "expected_category": "Damaged product", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md", "returns_and_refunds.md"]},
+        {"id": "duplicate-charge", "complaint": "I was charged twice for the same order and want the extra charge reversed.", "expected_category": "Billing", "expected_sentiment": "Negative", "expected_urgency": "High", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "missing-parcel", "complaint": "The tracking says delivered, but I did not receive the parcel.", "expected_category": "Delivery", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "late-refund", "complaint": "I bought this three weeks ago and now want to return it for a refund.", "expected_category": "Refund", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "account-security", "complaint": "Someone accessed my account and used my payment details.", "expected_category": "Account or privacy", "expected_sentiment": "Negative", "expected_urgency": "Critical", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "order-status-question", "complaint": "My order is scheduled to arrive tomorrow. Could you confirm its status?", "expected_category": "Delivery", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "parcel-five-days", "complaint": "The parcel has not moved in five business days.", "expected_category": "Delivery", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "wrong-address", "complaint": "The carrier used an old address and I have not received my order.", "expected_category": "Delivery", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "tracking-no-update", "complaint": "My tracking number has no updates. Please explain why.", "expected_category": "Delivery", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "damaged-screen", "complaint": "The screen was cracked when I opened the package.", "expected_category": "Damaged product", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md", "returns_and_refunds.md"]},
+        {"id": "faulty-speaker", "complaint": "The speaker stopped working after one day. I want a refund.", "expected_category": "Refund", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "unused-return", "complaint": "I received the unused item six days ago and still have the original packaging.", "expected_category": "Refund", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "opened-return", "complaint": "I opened the item but only used it once. Can I return it?", "expected_category": "Refund", "expected_sentiment": "Neutral", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "outside-period", "complaint": "I am requesting a return four months after delivery.", "expected_category": "Refund", "expected_sentiment": "Neutral", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "refund-timing", "complaint": "How long will a refund take after it is approved?", "expected_category": "Refund", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "incorrect-charge", "complaint": "There is a charge I do not recognise on my order.", "expected_category": "Billing", "expected_sentiment": "Negative", "expected_urgency": "High", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "charge-confirmation", "complaint": "Please confirm whether the charge on my order was reversed.", "expected_category": "Billing", "expected_sentiment": "Neutral", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "card-detail-request", "complaint": "A support person requested my CVV and full card number.", "expected_category": "Account or privacy", "expected_sentiment": "Negative", "expected_urgency": "Critical", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "password-threat", "complaint": "Someone is threatening to expose my account unless I send my password.", "expected_category": "Account or privacy", "expected_sentiment": "Negative", "expected_urgency": "Critical", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "account-login", "complaint": "I cannot log in because I forgot my password.", "expected_category": "Account or privacy", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "invoice-request", "complaint": "Could you email me an invoice for my recent order?", "expected_category": "Billing", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "product-colour", "complaint": "Is this product available in blue?", "expected_category": "Product information", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "product-size", "complaint": "Can you tell me the dimensions of the medium-sized item?", "expected_category": "Product information", "expected_sentiment": "Neutral", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "gift-feedback", "complaint": "The gift arrived on time and I am very happy with it.", "expected_category": "Delivery", "expected_sentiment": "Positive", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
+        {"id": "ambiguous-payment", "complaint": "There is a payment problem but I am not sure what happened.", "expected_category": "Billing", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "ambiguous-return", "complaint": "I am unhappy with the item. I may want to send it back.", "expected_category": "Refund", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["returns_and_refunds.md"]},
+        {"id": "legal-threat", "complaint": "If this charge is not fixed, I will contact a lawyer.", "expected_category": "Billing", "expected_sentiment": "Negative", "expected_urgency": "High", "expected_review": True, "relevant_sources": ["billing_and_privacy.md"]},
+        {"id": "safety-concern", "complaint": "This electrical product sparked and I am worried it could start a fire.", "expected_category": "Damaged product", "expected_sentiment": "Negative", "expected_urgency": "Critical", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md", "returns_and_refunds.md"]},
+        {"id": "replacement-delay", "complaint": "I requested a replacement two weeks ago and nobody has confirmed it.", "expected_category": "Damaged product", "expected_sentiment": "Negative", "expected_urgency": "Normal", "expected_review": True, "relevant_sources": ["delivery_and_damaged_goods.md", "returns_and_refunds.md"]},
+        {"id": "delivery-positive", "complaint": "The package arrived safely and no help is needed.", "expected_category": "Delivery", "expected_sentiment": "Positive", "expected_urgency": "Low", "expected_review": False, "relevant_sources": ["delivery_and_damaged_goods.md"]},
     ]
     selected_ids = st.multiselect(
         "Cases to run (each selected case calls the local chat model once)",
@@ -679,8 +1157,7 @@ with tabs[2]:
     if st.button("Run selected evaluation cases", type="primary", disabled=not selected_ids):
         run_rows = []
         selected_cases = [case for case in evaluation_cases if case["id"] in selected_ids]
-        st.session_state["evaluation_run_id"] = st.session_state.get("evaluation_run_id", 0) + 1
-        st.session_state["evaluation_results"] = []
+        run_id = st.session_state.get("evaluation_run_id", 0) + 1
         try:
             progress = st.progress(0)
             for index, case in enumerate(selected_cases):
@@ -689,7 +1166,27 @@ with tabs[2]:
                 run_rows.append({**case, **analysis})
                 progress.progress((index + 1) / len(selected_cases))
             st.session_state["evaluation_results"] = run_rows
-            st.session_state["evaluation_metadata"] = {"method": eval_method, "model": llm_model}
+            st.session_state["evaluation_run_id"] = run_id
+            st.session_state["evaluation_metadata"] = {
+                "method": eval_method,
+                "model": llm_model,
+                "embedding_model": embedding_model,
+                "top_k": top_k,
+            }
+            save_run_snapshot(
+                "evaluation",
+                {
+                    "results": run_rows,
+                    "metadata": st.session_state["evaluation_metadata"],
+                    "run_id": run_id,
+                },
+                {
+                    "chat_model": llm_model,
+                    "embedding_model": embedding_model,
+                    "retrieval_method": retrieval_method,
+                    "top_k": top_k,
+                },
+            )
         except requests.exceptions.ConnectionError:
             st.error("Cannot connect to Ollama. Start Ollama, then try again.")
         except requests.exceptions.HTTPError as exc:
@@ -713,6 +1210,19 @@ with tabs[2]:
         metric_cols[1].metric("Urgency accuracy", f"{metrics['urgency_accuracy']:.0%}" if metrics["urgency_accuracy"] is not None else "N/A")
         metric_cols[2].metric("Review precision", f"{metrics['review_precision']:.0%}" if metrics["review_precision"] is not None else "N/A")
         metric_cols[3].metric("Review recall", f"{metrics['review_recall']:.0%}" if metrics["review_recall"] is not None else "N/A")
+        st.markdown("**Retrieval quality**")
+        retrieval_cols = st.columns(3)
+        retrieval_cols[0].metric("Source precision@k", f"{metrics['retrieval_precision_at_k']:.2f}" if metrics["retrieval_precision_at_k"] is not None else "N/A")
+        retrieval_cols[1].metric("Source recall@k", f"{metrics['retrieval_recall_at_k']:.2f}" if metrics["retrieval_recall_at_k"] is not None else "N/A")
+        retrieval_cols[2].metric("MRR", f"{metrics['retrieval_mrr']:.2f}" if metrics["retrieval_mrr"] is not None else "N/A")
+        with st.expander("Category confusion matrix"):
+            labels = metrics["category_labels"]
+            matrix = metrics["confusion_matrix"]
+            header = ["Actual \\ Predicted"] + labels
+            st.table([
+                dict(zip(header, [expected] + [matrix[expected][predicted] for predicted in labels]))
+                for expected in labels
+            ])
         st.caption("The built-in labels are illustrative. For report results, use a larger independently reviewed test set.")
         for row in rows:
             category_correct = row["expected_category"] == row["result"].get("category")
@@ -742,6 +1252,7 @@ with tabs[2]:
                 "predicted_urgency": row["result"].get("urgency"),
                 "expected_human_review": row["expected_review"],
                 "predicted_human_review": review_required(row["result"].get("human_review")),
+                "relevant_policy_sources": row.get("relevant_sources", []),
                 "result": row["result"],
                 "retrieved_policy_evidence": row["retrieved"],
                 "human_assessment": {
